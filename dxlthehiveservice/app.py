@@ -204,8 +204,11 @@ class TheHiveService(Application):
             default_value=self._DEFAULT_HTTPS_PORT \
                 if use_ssl else self._DEFAULT_HTTP_PORT)
 
+        formatted_host = "[{}]".format(host) \
+            if isinstance(host, str) and ":" in host and not host.startswith("[") \
+            else host
         self._api_url = "http{}://{}:{}".format(
-            "s" if use_ssl else "", host, port)
+            "s" if use_ssl else "", formatted_host, port)
 
         self._api_names = self._get_setting_from_config(
             self._GENERAL_CONFIG_SECTION,

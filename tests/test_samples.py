@@ -535,8 +535,45 @@ class Sample(unittest.TestCase):
         self.assertEqual(Message.MESSAGE_TYPE_ERROR, sent_res.message_type)
 
         from dxlthehiveservice.thehive_client import TheHiveClient
-        hive_client = TheHiveClient(dxl_client, "https://localhost:9000", "key", None, False)
+        hive_client = TheHiveClient(
+            dxl_client, "https://localhost:9000", "secret-key",
+            "secret-pass", False)
         arr_req = Request("/opendxl-thehive/service/thehive-api/case/create")
         arr_req.payload = b"[1, 2, 3]"
-        with self.assertRaises(ValueError):
-            hive_client.post(arr_req, "/api/case")
+        dxl_client.send_response.reset_mock()
+        hive_client.post(arr_req, "/api/case")
+        sent_res = dxl_client.send_response.call_args[0][0]
+        self.assertEqual(Message.MESSAGE_TYPE_ERROR, sent_res.message_type)
+        self.assertIn("JSON object", sent_res.error_message.decode("utf-8"))
+
+        bad_json_req = Request("/opendxl-thehive/service/thehive-api/case/create")
+        bad_json_req.payload = b"{not json"
+        dxl_client.send_response.reset_mock()
+        hive_client.post(bad_json_req, "/api/case")
+        sent_res = dxl_client.send_response.call_args[0][0]
+        self.assertEqual(Message.MESSAGE_TYPE_ERROR, sent_res.message_type)
+
+        # Redaction and timeout
+        req = Request("/opendxl-thehive/service/thehive-api/case/get")
+        with patch("dxlthehiveservice.thehive_client.requests.get",
+                   side_effect=RuntimeError("leak secret-key secret-pass")) as mock_get:
+            dxl_client.send_response.reset_mock()
+            hive_client.get(req, "/api/case/1")
+            self.assertEqual(
+                TheHiveClient.DEFAULT_TIMEOUT,
+                mock_get.call_args.kwargs.get("timeout"))
+            err_res = dxl_client.send_response.call_args[0][0]
+            self.assertEqual(Message.MESSAGE_TYPE_ERROR, err_res.message_type)
+            err_msg = err_res.error_message.decode("utf-8")
+            self.assertNotIn("secret-key", err_msg)
+            self.assertNotIn("secret-pass", err_msg)
+
+        # Non-JSON HTTP error response
+        from mock import MagicMock as _MM
+        html_resp = _MM()
+        html_resp.status_code = 502
+        html_resp.reason = "Bad Gateway"
+        html_resp.json.side_effect = ValueError("No JSON")
+        err_http = TheHiveClient._build_http_error_response(req, html_resp)
+        self.assertEqual(502, err_http.error_code)
+        self.assertIn("502", err_http.error_message)

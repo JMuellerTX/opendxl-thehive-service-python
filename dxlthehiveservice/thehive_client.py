@@ -14,6 +14,9 @@ class TheHiveClient(object):
     """
     HTTP client through which requests to TheHive server should be sent.
     """
+    #: Default HTTP request timeout in seconds
+    DEFAULT_TIMEOUT = 30
+
     def __init__(self, dxl_client, api_url, api_principal,
                  api_password, verify_certificate):
         """
@@ -40,6 +43,17 @@ class TheHiveClient(object):
         self._request_auth = (api_principal, api_password) \
             if api_password else None
         self._verify_certificate = verify_certificate
+        self._secrets = [
+            secret for secret in (api_principal, api_password) if secret
+        ]
+
+    def _redact(self, message):
+        if not message:
+            return message
+        text = str(message)
+        for secret in self._secrets:
+            text = text.replace(secret, "<redacted>")
+        return text
 
     @staticmethod
     def _build_http_error_response(dxl_request, response):
@@ -53,19 +67,31 @@ class TheHiveClient(object):
         :return: The error response to deliver to the DXL fabric.
         :rtype: dxlclient.message.ErrorResponse
         """
-        response_dict = response.json()
-        error_message = response_dict.get("message")
-        if not error_message:
-            errors = response_dict.get("errors")
-            if errors:
-                first_error = errors[0]
-                if isinstance(first_error, dict):
-                    error_message = first_error.get("message")
-                elif isinstance(first_error, list):
-                    first_suberror = first_error[0]
-                    if isinstance(first_suberror, dict):
-                        error_message = first_suberror.get(
-                            "message")
+        error_message = None
+        response_dict = None
+        try:
+            parsed = response.json()
+            if isinstance(parsed, dict):
+                response_dict = parsed
+        except ValueError:
+            response_dict = None
+
+        if response_dict is not None:
+            error_message = response_dict.get("message")
+            if not error_message:
+                errors = response_dict.get("errors")
+                if isinstance(errors, list) and errors:
+                    first_error = errors[0]
+                    if isinstance(first_error, dict):
+                        error_message = first_error.get("message")
+                    elif isinstance(first_error, list) and first_error:
+                        first_suberror = first_error[0]
+                        if isinstance(first_suberror, dict):
+                            error_message = first_suberror.get("message")
+        elif response.reason:
+            error_message = "HTTP {} {}".format(
+                response.status_code, response.reason)
+
         if error_message:
             log_message = "Error handling request: {}".format(
                 error_message
@@ -83,10 +109,12 @@ class TheHiveClient(object):
                 if error_message else "Error handling request",
             error_code=response.status_code
         )
-        MessageUtils.dict_to_json_payload(res, response_dict)
+        if response_dict is not None:
+            MessageUtils.dict_to_json_payload(res, response_dict)
         return res
 
-    def _request(self, dxl_request, path, request_fn, body=None):
+    def _request(self, dxl_request, path, request_fn, body=None,
+                 parse_json_body=False):
         """
         Make a request to TheHive server, delivering the response to the
         DXL fabric.
@@ -97,8 +125,15 @@ class TheHiveClient(object):
         :param function request_fn: Callback which is invoked to make
             TheHive request.
         :param str body: Request body to include in the request.
+        :param bool parse_json_body: Whether to parse and validate the DXL
+            request payload as a JSON object when ``body`` is ``None``.
         """
         try:
+            if parse_json_body and body is None:
+                body = MessageUtils.json_payload_to_dict(dxl_request)
+            if parse_json_body and not isinstance(body, dict):
+                raise ValueError("Request payload must be a JSON object")
+
             request_url = self._api_url + path
             response = request_fn(request_url, body)
             if 200 <= response.status_code <= 299:
@@ -111,8 +146,8 @@ class TheHiveClient(object):
                 # an error message from the response body.
                 res = self._build_http_error_response(dxl_request, response)
         except Exception as ex:
-            error_str = str(ex)
-            logger.exception("Error handling request: %s", error_str)
+            error_str = self._redact(str(ex))
+            logger.error("Error handling request: %s", error_str)
             res = ErrorResponse(dxl_request,
                                 error_message=MessageUtils.encode(error_str))
         self._dxl_client.send_response(res)
@@ -130,7 +165,8 @@ class TheHiveClient(object):
             return requests.get(request_url,
                                 headers=self._request_headers,
                                 auth=self._request_auth,
-                                verify=self._verify_certificate)
+                                verify=self._verify_certificate,
+                                timeout=self.DEFAULT_TIMEOUT)
         self._request(dxl_request, path, _handle_request)
 
     def post(self, dxl_request, path, body=None):
@@ -143,16 +179,13 @@ class TheHiveClient(object):
         :param str path: URL subpath for the request to send to TheHive server.
         :param str body: Body to include in the HTTP request.
         """
-        if body is None:
-            body = MessageUtils.json_payload_to_dict(dxl_request)
-        if not isinstance(body, dict):
-            raise ValueError("Request payload must be a JSON object")
-
         def _handle_request(request_url, body):
             return requests.post(request_url,
                                  headers=self._request_headers,
                                  json=body,
                                  auth=self._request_auth,
-                                 verify=self._verify_certificate)
+                                 verify=self._verify_certificate,
+                                 timeout=self.DEFAULT_TIMEOUT)
 
-        self._request(dxl_request, path, _handle_request, body)
+        self._request(dxl_request, path, _handle_request, body,
+                      parse_json_body=True)
